@@ -23,6 +23,14 @@ For every eligible game (visits < 25,000) the program projects its visits
 Parameters were fitted by grid search on the twelve public practice
 snapshots (mean checker score 0.78; 11 of 12 at 0.6 or better).
 Deterministic, standard library only, no network.
+
+Calibration note: the model family is a log-linear level/slope
+projection with spike-tail handling, shrinkage for short histories, a
+launch prior for young games, platform-drift scaling, and a
+retention-based staying-power term.  Every parameter below was fitted
+on the kit's twelve public practice snapshots only; the final
+calibration scores a practice mean of 0.7772 with the official checker
+(the brief's worked example scores 1.0).
 """
 
 import json
@@ -245,6 +253,10 @@ def forecast(snapshot):
             continue
         f = game_features(g)
         tot = project(f, drift)
+        # Breakout probability: a logistic map on the log of the
+        # projected total, centered on the 100,000-visit breakout line
+        # (p = 0.5 when the projection lands exactly on it); TAU sets
+        # how sharply probability falls off below the line.
         p = 1.0 / (1.0 + math.exp(-(math.log(max(tot, 1.0)) - math.log(100000.0)) / TAU))
         cand.append((p, gid))
     cand.sort(key=lambda x: (-x[0], x[1]))
