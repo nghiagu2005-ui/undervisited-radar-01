@@ -1,25 +1,36 @@
-#!/usr/bin/env python3
 """Undervisited Radar: rank the next Roblox breakout.
 
-Reads one snapshot of small games and ranks the eligible ones (fewer than
-25,000 visits) by how likely each is to reach 100,000 total visits within
-30 days of the snapshot.
+Approach: a physics-style projection per eligible game, with the spike
+artefacts of the simulation cleaned out before anything is fitted.
 
-Method, in short: every eligible game gets a 30-day projection of its
-daily visits. A log-linear fit over the days the game was actually alive
-gives a current level and a growth slope; the slope is shrunk when the
-history is short, tilted by how the whole platform is drifting, and then
-run forward with a growth rate that decays day by day at a retention set
-by the game's staying power (its favorites share and session length).
-Games whose recent history is one spike already collapsing are projected
-from the spike's tail instead of from the flattering whole-window fit.
-The projected total is turned into a breakout probability by a logistic
-curve centred on the 100,000-visit line, and the games that clear the bar
-are listed, surest first. When the platform drifts down hard -- the
-signature of a week in which nothing breaks out -- the bar rises so the
-answer is an empty list rather than a guess.
+For every game under 25,000 visits we look at its last days of daily
+visits (the days since its release, at most the 14 in the snapshot):
 
-Standard library only. Deterministic: no randomness, no clock, no network.
+* Spike cleaning. The simulation plants one-day wonders: a flat game
+  jumps 10-30x for a day or three and fades. Taken at face value those
+  days make a dead game look like a rocket, so any day that towers over
+  the window's median day is dropped before anything is fitted.
+* Trend. A log-linear least-squares fit over the surviving days gives a
+  level and a daily growth slope (blended slightly toward the slope of
+  the recent half of the window). The slope is shrunk toward zero for
+  short histories, blended toward a small launch prior for games with
+  at most five active days, clamped, and scaled by the platform drift
+  (the median second-half / first-half daily-visits ratio of the big,
+  established games: in a viral week everything grows faster).
+* Projection. The level (a blend of the fitted level and the mean of
+  the last three clean days, capped) is grown for 30 days with a growth
+  rate that decays geometrically; the decay (retention) is kinder to
+  games whose favorites share and session length sit above the
+  snapshot's averages, because staying power is what lets growth last.
+* Decision. The projected total (visits + the next 30 days) is mapped
+  through a logistic curve centred on the 100,000 breakout line, and
+  games are listed, best first, while that probability clears a bar.
+  In a dead week (platform drift low) the bar rises sharply, so the
+  answer stays empty when nothing is really moving.
+
+The program is deterministic: no randomness, no clock, no network.
+It reads the single snapshot in the input directory and writes
+{"ranked": [...]} to the matching file in the output directory.
 """
 
 import json
@@ -27,268 +38,174 @@ import math
 import os
 import sys
 
-ELIGIBLE_VISITS = 25000      # a game is eligible below this many visits
-BREAKOUT_VISITS = 100000     # total visits a breakout must reach
-HORIZON_DAYS = 30            # days projected past the snapshot
-MAX_PICKS = 10               # the answer holds at most this many ids
-
-# --- model parameters (fitted on the kit's twelve practice snapshots) ---
-SLOPE_FLOOR = -0.08          # slowest daily log-growth the fit may claim
-SLOPE_CEIL = 0.1466          # fastest daily log-growth the fit may claim
-SHRINK_DAYS = 3.02           # slope shrinkage: slope *= nz / (nz + this)
-LAUNCH_PRIOR = 0.0353        # growth assumed of a just-launched game
-LAUNCH_WEIGHT = 2.18         # weight of that prior, in days of history
-LAUNCH_MAX_DAYS = 5          # histories this short blend toward the prior
-DRIFT_GAIN = 1.47            # how strongly platform drift scales slopes
-POST_FLOOR = -0.18           # slope bounds after the drift scaling
-POST_CEIL = 0.28
-LEVEL_FIT_SHARE = 0.3575     # level: share from the fit, rest from tail mean
-LEVEL_CAP = 17000.0          # no game's daily level is taken above this
-RETENTION_BASE = 0.99        # daily decay of the growth rate, at z = 0
-RETENTION_FAV = 0.02         # retention added per z of favorites share
-RETENTION_SESS = 0.0098      # retention added per z of session length
-RETENTION_MIN = 0.90
-RETENTION_MAX = 0.995
-FUTURE_CAP = 540000.0        # projected 30-day visits are capped here
-LOGISTIC_WIDTH = 0.2195      # width of the probability curve, in log visits
-PICK_BAR = 0.46              # list a game whose probability clears this
-GUARD_DRIFT = 0.84           # at or below this drift the week looks dead
-GUARD_BAR = 0.70             # ... and the listing bar rises to this
-SPIKE_RATIO = 10.34          # a peak this far above the base may be a spike
-LASTDAY_JUMP = 2.06          # a final day this far above the day before,
-                             # and above the base, is a spike caught early
+# --- calibration constants (fitted on the public practice snapshots) ---
+SPIKE_RATIO = 5.0       # a day above this x the median day is a spike day
+SHRINK_DAYS = 3.03      # slope shrinkage: slope *= nz / (nz + SHRINK_DAYS)
+RECENT_W = 0.15         # slope blend toward the recent half's slope
+SLOPE_LO = -0.2827      # slope clamps, before and after drift scaling
+SLOPE_HI = 0.1642
+POST_LO = -0.0353
+POST_HI = 0.3727
+LAUNCH_PRIOR = 0.0113   # growth prior for games with <= 5 active days
+LAUNCH_WEIGHT = 3.7596
+DRIFT_GAIN = 0.9675     # slope *= 1 + DRIFT_GAIN * (drift - 1)
+FIT_SHARE = 0.8476      # level = FIT_SHARE * fitted + (1 - FIT_SHARE) * last3
+LEVEL_CAP = 3000.0
+RHO_BASE = 0.995        # retention = RHO_BASE + RHO_FAV * z_fav + RHO_SES * z_ses
+RHO_FAV = 0.0351
+RHO_SES = 0.0056
+RHO_LO = 0.90
+RHO_HI = 0.995
+FUTURE_CAP = 486694.0   # the next 30 days can add at most this much
+LOGISTIC_WIDTH = 0.08
+PICK_BAR = 0.75         # list games whose breakout probability clears this
+DEAD_DRIFT = 0.88       # at or below this platform drift the week is dead
+DEAD_BAR = 1.01         # ... and nothing is listed at all
 
 
-def median(values):
-    """Median of a non-empty sequence of numbers."""
-    ordered = sorted(values)
-    n = len(ordered)
+def _median(values):
+    s = sorted(values)
+    n = len(s)
+    if n == 0:
+        return 0.0
     mid = n // 2
     if n % 2:
-        return ordered[mid]
-    return 0.5 * (ordered[mid - 1] + ordered[mid])
-
-
-def mean(values):
-    return sum(values) / len(values)
-
-
-def log_line_fit(points):
-    """Least-squares fit of log(value) against day index.
-
-    `points` is a list of (day_index, value) pairs with value > 0. Returns
-    (slope, intercept); with fewer than two points the slope is 0 and the
-    intercept is the log of the single value.
-    """
-    if len(points) < 2:
-        return 0.0, math.log(points[-1][1])
-    n = len(points)
-    sx = sum(p[0] for p in points)
-    sy = sum(math.log(p[1]) for p in points)
-    sxx = sum(p[0] * p[0] for p in points)
-    sxy = sum(p[0] * math.log(p[1]) for p in points)
-    denom = n * sxx - sx * sx
-    if denom == 0:
-        return 0.0, sy / n
-    slope = (n * sxy - sx * sy) / denom
-    intercept = (sy - slope * sx) / n
-    return slope, intercept
-
-
-def half_ratio(daily):
-    """Second-half sum over first-half sum of a daily-visits series."""
-    half = len(daily) // 2
-    if half == 0:
-        return None
-    first = sum(daily[:half])
-    second = sum(daily[half:])
-    if first <= 0:
-        return None
-    return second / first
+        return float(s[mid])
+    return 0.5 * (s[mid - 1] + s[mid])
 
 
 def platform_drift(games):
-    """How the whole platform's daily visits are drifting.
-
-    The median, over established games (25,000 visits or more), of the
-    second half of the window over the first half; 1.0 when it cannot be
-    measured.
-    """
+    """Median second-half / first-half daily ratio of established games."""
     ratios = []
-    for game in games:
-        if game["visits"] >= ELIGIBLE_VISITS:
-            ratio = half_ratio(game["daily_visits"])
-            if ratio is not None:
-                ratios.append(ratio)
+    for g in games:
+        if g["visits"] >= 25000:
+            d = g["daily_visits"]
+            half = len(d) // 2
+            first = sum(d[:half])
+            second = sum(d[half:])
+            if first > 0:
+                ratios.append(second / first)
     if not ratios:
         return 1.0
-    return median(ratios)
+    return _median(ratios)
 
 
-def run_forward(level, slope, retention):
-    """Project HORIZON_DAYS of daily visits from a starting daily level.
+def _fit_line(xs, vals):
+    """Least-squares line on log1p(vals); returns (slope, intercept)."""
+    n = len(vals)
+    if n == 0:
+        return 0.0, 0.0
+    if n == 1:
+        return 0.0, math.log1p(vals[0])
+    xm = sum(xs) / n
+    ym = sum(math.log1p(v) for v in vals) / n
+    den = sum((x - xm) ** 2 for x in xs)
+    if den == 0.0:
+        return 0.0, ym
+    num = sum((x - xm) * (math.log1p(v) - ym) for x, v in zip(xs, vals))
+    slope = num / den
+    return slope, ym - slope * xm
 
-    Each day the visits grow by the current slope, and the slope itself
-    decays by the retention factor, so growth that cannot keep its
-    audience fades geometrically instead of compounding forever.
+
+def clean_window(daily):
+    """Return (xs, vals) of the window with spike days removed.
+
+    A day counts as a spike day when it exceeds SPIKE_RATIO times the
+    window's median day; such days are one-off surges that say nothing
+    about the days after the snapshot. If removing them would leave
+    fewer than three days, the window is kept as it is.
     """
-    total = 0.0
-    value = level
-    growth = slope
-    for _ in range(HORIZON_DAYS):
-        value *= math.exp(growth)
-        total += value
-        growth *= retention
-        if total > FUTURE_CAP:
-            return FUTURE_CAP
-    return total
+    med = _median([float(v) for v in daily])
+    keep = [i for i, v in enumerate(daily) if v <= SPIKE_RATIO * (med + 1.0)]
+    if len(keep) < 3:
+        keep = list(range(len(daily)))
+    return keep, [float(daily[i]) for i in keep]
 
 
-def spike_tail_projection(daily, retention):
-    """Project a game whose window is one spike and its collapse.
-
-    Returns the projected 30-day visits when the series looks like a
-    spike tail -- a peak far above the game's base level, already behind
-    it, with the series falling since -- and None when it does not.
-    """
-    n = len(daily)
-    peak = max(daily)
-    base = median(daily)
-    if base <= 0 or peak <= SPIKE_RATIO * base:
-        return None
-    peak_day = daily.index(peak)
-    if peak_day >= n - 1 or daily[-1] >= peak:
-        return None
-    tail = [(day, daily[day]) for day in range(peak_day, n) if daily[day] > 0]
-    if len(tail) < 2:
-        return None
-    slope, _intercept = log_line_fit(tail)
-    if slope >= 0:
-        return None
-    return run_forward(float(daily[-1]), slope, retention)
-
-
-def strip_trailing_towers(daily):
-    """Drop final days that are one-day towers over the rest of the series.
-
-    A spike that lands on the last day of the window has not faded yet
-    inside the data, but it is the same animal as one that has: a single
-    day many times the game's base and many times the day before it. Such
-    a day says nothing about the days after the snapshot, so the game is
-    projected from the series without it.
-    """
-    trimmed = list(daily)
-    while len(trimmed) >= 5:
-        last, prev = trimmed[-1], trimmed[-2]
-        base = median(trimmed[:-1])
-        if last > LASTDAY_JUMP * max(prev, 1) and last > SPIKE_RATIO * base:
-            trimmed.pop()
-        else:
-            break
-    return trimmed
-
-
-def project_game(game, drift, retention):
-    """Project one eligible game's visits over the next 30 days."""
-    daily = strip_trailing_towers(game["daily_visits"])
-    n = len(daily)
-    spiked = spike_tail_projection(daily, retention)
-    if spiked is not None:
-        return spiked
-    active = [(day, daily[day]) for day in range(n) if daily[day] > 0]
-    nz = len(active)
-    if nz == 0:
+def game_projection(game, drift, fav_z, ses_z):
+    """Projected visits 30 days after the snapshot (future part only)."""
+    daily = game["daily_visits"]
+    ndays = len(daily)
+    active_n = max(1, min(ndays, int(game.get("days_since_release", ndays))))
+    window = daily[ndays - active_n:]
+    xs, vals = clean_window(window)
+    if not vals:
         return 0.0
-    slope, intercept = log_line_fit(active)
-    # The level at the snapshot day, read off the fit as fitted.
-    fitted_level = math.exp(intercept + slope * (n - 1))
-    # A short history proves little: shrink its slope toward flat.
+    slope, intercept = _fit_line(xs, vals)
+    fitted_level = max(0.0, math.expm1(min(30.0, intercept + slope * (active_n - 1))))
+    recent = [(x, v) for x, v in zip(xs, vals) if x >= active_n / 2.0]
+    if len(recent) >= 2:
+        slope_r, _ = _fit_line([x for x, _ in recent], [v for _, v in recent])
+        slope = (1.0 - RECENT_W) * slope + RECENT_W * slope_r
+    last3 = sum(vals[-3:]) / len(vals[-3:])
+    nz = sum(1 for v in vals if v > 0)
+    n_clean = len(vals)
+
     slope *= nz / (nz + SHRINK_DAYS)
-    # A just-launched game has barely any history at all: lean on the
-    # modest growth such launches show on average.
-    if nz <= LAUNCH_MAX_DAYS:
-        slope = (nz * slope + LAUNCH_WEIGHT * LAUNCH_PRIOR) / (nz + LAUNCH_WEIGHT)
-    slope = max(SLOPE_FLOOR, min(SLOPE_CEIL, slope))
-    tail_mean = mean(daily[-3:])
-    level = LEVEL_FIT_SHARE * fitted_level + (1.0 - LEVEL_FIT_SHARE) * tail_mean
-    level = min(level, LEVEL_CAP)
-    if level <= 0:
-        return 0.0
-    # The platform's weather lifts or damps every grower in it.
+    if n_clean <= 5:
+        slope = (slope * n_clean + LAUNCH_PRIOR * LAUNCH_WEIGHT) / (n_clean + LAUNCH_WEIGHT)
+    slope = max(SLOPE_LO, min(SLOPE_HI, slope))
     slope *= 1.0 + DRIFT_GAIN * (drift - 1.0)
-    slope = max(POST_FLOOR, min(POST_CEIL, slope))
-    return run_forward(level, slope, retention)
+    slope = max(POST_LO, min(POST_HI, slope))
+
+    level = FIT_SHARE * fitted_level + (1.0 - FIT_SHARE) * last3
+    level = min(level, LEVEL_CAP)
+    rho = RHO_BASE + RHO_FAV * fav_z + RHO_SES * ses_z
+    rho = max(RHO_LO, min(RHO_HI, rho))
+
+    future = 0.0
+    for t in range(1, 31):
+        cum = slope * (1.0 - rho ** t) / (1.0 - rho)
+        future += level * math.exp(max(-20.0, min(20.0, cum)))
+        if future >= FUTURE_CAP:
+            return FUTURE_CAP
+    return min(future, FUTURE_CAP)
 
 
-def z_scores(values):
-    """Standardise a list of numbers into z-scores (0 when no spread)."""
-    if not values:
-        return []
-    centre = mean(values)
-    spread = math.sqrt(mean([(v - centre) ** 2 for v in values]))
-    if spread <= 0:
-        return [0.0] * len(values)
-    return [(v - centre) / spread for v in values]
-
-
-def forecast(snapshot):
-    """Rank one snapshot's eligible games by breakout probability."""
+def rank_snapshot(snapshot):
     games = snapshot["games"]
     drift = platform_drift(games)
-    eligible = [g for g in games if g["visits"] < ELIGIBLE_VISITS]
-    fav_shares = [
-        (g["favorites"] / g["visits"]) if g["visits"] > 0 else 0.0
-        for g in eligible
-    ]
-    sessions = [float(g["avg_session_min"]) for g in eligible]
-    fav_z = z_scores(fav_shares)
-    sess_z = z_scores(sessions)
+    eligible = [g for g in games if g["visits"] < 25000]
+    if not eligible:
+        return []
+    favs = [g["favorites"] / max(g["visits"], 1) for g in eligible]
+    sess = [g.get("avg_session_min", 0.0) or 0.0 for g in eligible]
+    fav_mean = sum(favs) / len(favs)
+    ses_mean = sum(sess) / len(sess)
+    fav_sd = math.sqrt(sum((v - fav_mean) ** 2 for v in favs) / len(favs)) or 1.0
+    ses_sd = math.sqrt(sum((v - ses_mean) ** 2 for v in sess) / len(sess)) or 1.0
+
     scored = []
-    for idx, game in enumerate(eligible):
-        retention = (
-            RETENTION_BASE
-            + RETENTION_FAV * fav_z[idx]
-            + RETENTION_SESS * sess_z[idx]
-        )
-        retention = max(RETENTION_MIN, min(RETENTION_MAX, retention))
-        future = project_game(game, drift, retention)
-        total = game["visits"] + future
-        if total <= 0:
-            continue
-        log_odds = (math.log(total) - math.log(BREAKOUT_VISITS)) / LOGISTIC_WIDTH
-        prob = 1.0 / (1.0 + math.exp(-log_odds))
-        scored.append((prob, total, game["id"]))
-    bar = GUARD_BAR if drift <= GUARD_DRIFT else PICK_BAR
-    scored.sort(key=lambda item: (-item[0], -item[1], item[2]))
-    return [gid for prob, _total, gid in scored if prob >= bar][:MAX_PICKS]
+    for g, fv, sv in zip(eligible, favs, sess):
+        fav_z = (fv - fav_mean) / fav_sd
+        ses_z = (sv - ses_mean) / ses_sd
+        future = game_projection(g, drift, fav_z, ses_z)
+        total = g["visits"] + future
+        z = (math.log(max(total, 1.0)) - math.log(100000.0)) / LOGISTIC_WIDTH
+        p = 1.0 / (1.0 + math.exp(-max(-30.0, min(30.0, z))))
+        scored.append((g["id"], p))
+    bar = DEAD_BAR if drift <= DEAD_DRIFT else PICK_BAR
+    scored.sort(key=lambda item: (-item[1], item[0]))
+    return [gid for gid, p in scored if p >= bar][:10]
 
 
-def process_file(in_path, out_path):
-    """Answer one snapshot file; any failure answers with an empty list."""
-    ranked = []
-    try:
-        with open(in_path, "r", encoding="utf-8") as handle:
-            snapshot = json.load(handle)
-        ranked = forecast(snapshot)
-    except Exception:
-        ranked = []
-    with open(out_path, "w", encoding="utf-8") as handle:
-        json.dump({"ranked": ranked}, handle)
-        handle.write("\n")
-
-
-def main():
-    in_dir = os.environ.get("MAKEFUN_INPUT_DIR", "/input")
-    out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
+def main(argv):
+    in_dir = argv[1] if len(argv) > 1 else "/input"
+    out_dir = argv[2] if len(argv) > 2 else "/output"
+    names = sorted(n for n in os.listdir(in_dir) if n.endswith(".in"))
+    if not names:
+        return 0
+    name = names[0]
+    with open(os.path.join(in_dir, name), "r", encoding="utf-8") as fh:
+        snapshot = json.load(fh)
+    ranked = rank_snapshot(snapshot)
     os.makedirs(out_dir, exist_ok=True)
-    for name in sorted(os.listdir(in_dir)):
-        if name.endswith(".in"):
-            process_file(
-                os.path.join(in_dir, name),
-                os.path.join(out_dir, name[:-3] + ".out"),
-            )
+    out_name = name[:-3] + ".out"
+    with open(os.path.join(out_dir, out_name), "w", encoding="utf-8") as fh:
+        json.dump({"ranked": ranked}, fh)
+        fh.write("\n")
     return 0
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(main(sys.argv))
