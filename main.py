@@ -33,7 +33,7 @@ import statistics
 # --- fitted parameters -------------------------------------------------
 JUMP_THR = 12.0      # peak-vs-base ratio that marks the legacy spike refit
 SPIKE_RESID = 1.3    # level multiplier kept after a spike refit
-LVL_FIT = 0.35       # weight of the fit level vs the last-3-days mean
+LVL_FIT = 0.40       # weight of the fit level vs the last-3-days mean
 SHRINK_K = 3.0       # slope shrinkage: slope *= nz / (nz + SHRINK_K)
 SLOPE_MIN = -0.08
 SLOPE_CAP = 0.14
@@ -42,9 +42,9 @@ YOUNG_W = 2.0
 YOUNG_SLOPE = 0.03
 WEEK_W = 2.0         # slope *= 1 + WEEK_W * (platform drift - 1)
 RHO0 = 0.97          # base daily retention of growth
-RHO_FAV = 0.018      # retention gained per z of favorites share
+RHO_FAV = 0.0184     # retention gained per z of favorites share
 RHO_SESS = 0.006     # retention gained per z of session minutes
-LVL_CAP = 18000.0    # projected future visits are capped at LVL_CAP * 30
+LVL_CAP = 15500.0    # projected future visits are capped at LVL_CAP * 30
 TAU = 0.24           # softness of the projection -> probability map
 P_THR = 0.5          # breakout probability needed to list a game
 NONE_DRIFT = 0.90    # at or below this platform drift ...
@@ -162,6 +162,23 @@ def week_drift(games):
     return _median(ratios) if ratios else 1.0
 
 
+def _growth_factor(slope, rho):
+    """Thirty days of growth at the given slope, summed.
+
+    The time argument advances by steps that shrink geometrically at
+    rate rho: growth persists, but its clock slows as retention
+    compounds, so a hot slope cannot run away for the full month.
+    """
+    total = 0.0
+    dt = 0.0
+    step = 1.0
+    for _ in range(30):
+        dt += step
+        step *= rho
+        total += math.exp(slope * dt)
+    return total
+
+
 def project(f, drift):
     """Projected total visits: visits now plus the next 30 days."""
     d = f["d"]
@@ -204,14 +221,7 @@ def project(f, drift):
     z_fav = (f["favshare"] - 0.05) / 0.03
     z_sess = (f["sess"] - 13.0) / 6.0
     rho = max(0.80, min(0.995, RHO0 + RHO_FAV * z_fav + RHO_SESS * z_sess))
-    total_growth = 0.0
-    dt = 0.0
-    step = 1.0
-    for _ in range(30):
-        dt += step
-        step *= rho
-        total_growth += math.exp(slope * dt)
-    fut = level * total_growth
+    fut = level * _growth_factor(slope, rho)
     cap = LVL_CAP * 30.0
     if fut > cap:
         fut = cap
